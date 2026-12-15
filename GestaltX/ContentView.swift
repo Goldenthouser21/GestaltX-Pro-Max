@@ -38,15 +38,19 @@ struct ContentView: View {
     @AppStorage("GestaltX.acceptedWelcome.v1") private var acceptedWelcome = false
 
     var body: some View {
-        TabView(selection: $selectedTab) {
+                TabView(selection: $selectedTab) {
             NavigationStack { tools }
                 .tabItem { Label(L("Tools"), systemImage: "square.grid.2x2") }.tag(0)
             NavigationStack { FieldsView() }
                 .tabItem { Label(L("MG Control"), systemImage: "slider.horizontal.3") }.tag(1)
+            NavigationStack { BatteryThermalView() }
+                .tabItem { Label("Battery", systemImage: "battery.100") }.tag(2)
+            NavigationStack { CacheCleanerView() }
+                .tabItem { Label("Cleaner", systemImage: "trash") }.tag(3)
             NavigationStack { BackupsView(share: presentShare) }
-                .tabItem { Label(L("Backups"), systemImage: "clock.arrow.circlepath") }.tag(2)
+                .tabItem { Label(L("Backups"), systemImage: "clock.arrow.circlepath") }.tag(4)
             NavigationStack { AboutView() }
-                .tabItem { Label(L("About"), systemImage: "info.circle") }.tag(3)
+                .tabItem { Label(L("About"), systemImage: "info.circle") }.tag(5)
         }
         .environmentObject(model)
         .tint(.blue)
