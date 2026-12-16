@@ -75,27 +75,6 @@ jobs:
           cd Native/DeviceConsole
           ./build-xcframework.sh
 
-      - name: Register custom Swift files in Xcode project
-        run: |
-          gem install xcodeproj --no-document
-          ruby -e '
-            require "xcodeproj"
-            project = Xcodeproj::Project.open("GestaltX.xcodeproj")
-            target = project.targets.find { |t| t.name == "GestaltX" } || project.targets.first
-            group = project.main_group.find_subpath("GestaltX", true)
-
-            ["BatteryThermalView.swift", "CacheCleanerView.swift"].each do |filename|
-              next unless File.exist?("GestaltX/#{filename}")
-              existing = group.files.find { |f| f.path == filename }
-              file_ref = existing || group.new_file(filename)
-              unless target.source_build_phase.files_references.include?(file_ref)
-                target.add_file_references([file_ref])
-              end
-            end
-
-            project.save
-          '
-
       - name: Build IPA
         id: build
         run: |
