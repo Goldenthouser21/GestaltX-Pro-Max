@@ -1,146 +1,104 @@
-name: Build IPA
+#!/usr/bin/env bash
+# Build GestaltX and package an ad-hoc signed IPA with the entitlements of the
+# app and its share extension embedded. Re-signing tools such as AltStore and
+# SideStore read the entitlements from the existing signature to decide which
+# App Groups to register, so an unsigned IPA ends up without an App Group.
+#
+# Usage: .github/scripts/build-ipa.sh [output-dir]   (default: build/ipa)
+#
+# Set BUILD_DATE (YYYY-MM-DD) to write it to GestaltX/BuildDate.txt, which the
+# About page shows. In GitHub Actions, `version` and `ipa` are written to
+# GITHUB_OUTPUT.
+set -euo pipefail
 
-# Builds an ad-hoc signed IPA for every push to main, pull request, version
-# tag, release, and manual dispatch. The IPA keeps the App Group entitlements
-# of the app and its share extension, so AltStore and SideStore can register
-# the group when they re-sign it.
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+out="$(mkdir -p "${1:-$root/build/ipa}" && cd "${1:-$root/build/ipa}" && pwd)"
+cd "$root"
 
-on:
-  release:
-    types: [published]
-  push:
-    branches: [main]
-    tags:
-      - "v*"
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
-    inputs:
-      ref:
-        description: Branch, tag, or commit to build
-        type: string
-        default: main
+# Every target must share one marketing version
+version="$(sed -n 's/^[[:space:]]*MARKETING_VERSION = \(.*\);/\1/p' GestaltX.xcodeproj/project.pbxproj | sort -u)"
+if [[ -z "$version" || "$(wc -l <<< "$version")" -ne 1 ]]; then
+  echo "Error: expected one MARKETING_VERSION, found: ${version:-none}" >&2
+  exit 1
+fi
+echo "==> Building GestaltX $version"
 
-permissions:
-  contents: write
+if [[ -n "${BUILD_DATE:-}" ]]; then
+  printf '%s' "$BUILD_DATE" > GestaltX/BuildDate.txt
+fi
 
-concurrency:
-  group: build-ipa-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+# Locale JSON files must be compiled into the catalog used by both targets.
+if [[ -f scripts/generate_localization.py ]]; then
+  python3 scripts/generate_localization.py
+fi
 
-jobs:
-  build:
-    runs-on: xcode-27
-    timeout-minutes: 40
-    env:
-      REF: ${{ github.event.release.tag_name || inputs.ref || github.ref }}
-      TAG: ${{ github.event.release.tag_name || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ env.REF }}
-          fetch-depth: 0
+# Building the app target also builds the embedded share extension
+xcodebuild -quiet \
+  -project GestaltX.xcodeproj \
+  -target GestaltX \
+  -configuration Release \
+  -sdk iphoneos \
+  SYMROOT="$root/build" \
+  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO \
+  CODE_SIGN_IDENTITY="" \
+  DEVELOPMENT_TEAM="" \
+  build
 
-      - name: Select Xcode
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
+stage="$(mktemp -d)"
+trap 'rm -rf "$stage"' EXIT
+mkdir -p "$stage/Payload" "$out"
+cp -R "$root/build/Release-iphoneos/GestaltX.app" "$stage/Payload/"
+app="$stage/Payload/GestaltX.app"
+appex="$app/PlugIns/GestaltXShare.appex"
 
-      - name: Use the current build script for old tags
-        if: env.TAG != ''
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          git fetch --depth=1 origin "$DEFAULT_BRANCH"
-          git checkout FETCH_HEAD -- .github/scripts/build-ipa.sh
+echo "==> Signing with entitlements"
+# Sign nested code from the inside out: frameworks and dylibs, then the
+# extension, then the app
+while IFS= read -r -d '' item; do
+  codesign -f -s - "$item"
+done < <(find "$app" -depth \( -name '*.framework' -o -name '*.dylib' \) -print0)
 
-      - name: Restore native device console
-        id: gxconsole-cache
-        uses: actions/cache@v5
-        with:
-          path: Native/DeviceConsole/build/GXDeviceConsole.xcframework
-          key: gxconsole-${{ runner.os }}-${{ hashFiles('Native/DeviceConsole/build-xcframework.sh', 'Native/DeviceConsole/Cargo.toml', 'Native/DeviceConsole/Cargo.lock', 'Native/DeviceConsole/src/**', 'Native/DeviceConsole/vendor/**') }}
+# Older versions have no share extension
+bundles=()
+if [[ -d "$appex" ]]; then
+  codesign -f -s - --entitlements ShareExtension/GestaltXShare.entitlements "$appex"
+  bundles+=("$appex")
+fi
+codesign -f -s - --entitlements GestaltX/GestaltX.entitlements "$app"
+bundles+=("$app")
 
-      - name: Build native device console
-        if: steps.gxconsole-cache.outputs.cache-hit != 'true'
-        run: |
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          command -v nasm >/dev/null || brew install nasm
-          cd Native/DeviceConsole
-          ./build-xcframework.sh
+# Check the actual embedded signature, not just the entitlement source files.
+python3 - "${bundles[@]}" <<'VERIFY_ENTITLEMENTS'
+import plistlib, subprocess, sys
+common = None
+for bundle in sys.argv[1:]:
+    subprocess.run(["codesign", "--verify", "--strict", bundle], check=True)
+    result = subprocess.run(["codesign", "-d", "--entitlements", "-", "--xml", bundle], capture_output=True, check=True)
+    entitlements = plistlib.loads(result.stdout)
+    groups = entitlements.get("com.apple.security.application-groups", [])
+    if not isinstance(groups, list) or not groups or not all(isinstance(group, str) and group for group in groups):
+        raise SystemExit("Missing usable App Group entitlements in a signed bundle")
+    if entitlements.get("com.apple.developer.team-identifier"):
+        raise SystemExit("A developer Team ID must not be embedded in the ad-hoc package")
+    metadata = subprocess.run(["codesign", "-dvv", bundle], capture_output=True, text=True, check=True).stderr
+    if "Signature=adhoc" not in metadata or "TeamIdentifier=not set" not in metadata:
+        raise SystemExit("Expected an ad-hoc signature without a developer identity")
+    common = set(groups) if common is None else common.intersection(groups)
+if not common:
+    raise SystemExit("The app and share extension do not have a common App Group")
+print("App and embedded extensions retain common App Groups with ad-hoc signatures.")
+VERIFY_ENTITLEMENTS
 
-      - name: Auto-register new Swift files
-        run: |
-          gem install xcodeproj --no-document
-          ruby -e '
-            require "xcodeproj"
-            project = Xcodeproj::Project.open("GestaltX.xcodeproj")
-            target = project.targets.find { |t| t.name == "GestaltX" }
-            existing = target.source_build_phase.files.map { |f| f.file_ref&.real_path&.to_s }.compact
+ipa="$out/GestaltX_$version.ipa"
+# Keep an existing package until the replacement is complete.
+(cd "$stage" && zip -qry "$stage/GestaltX_$version.ipa" Payload)
+mv -f "$stage/GestaltX_$version.ipa" "$ipa"
+echo "==> Wrote $ipa"
 
-            ["BatteryThermalView.swift", "CacheCleanerView.swift"].each do |filename|
-              matches = Dir.glob("**/#{filename}")
-              if matches.empty?
-                puts "Warning: #{filename} not found in repo!"
-                next
-              end
-              matches.each do |file|
-                full_path = File.expand_path(file)
-                next if existing.include?(full_path)
-
-                rel_dir = File.dirname(file)
-                group = project.main_group.find_subpath(rel_dir, true)
-                group.set_source_tree("<group>")
-                group.set_path(rel_dir) if group.path.nil?
-
-                file_ref = group.new_reference(File.basename(file))
-                target.source_build_phase.add_file_reference(file_ref)
-                puts "Registered #{file} into GestaltX target"
-              end
-            end
-            project.save
-          '
-
-      - name: Build IPA
-        id: build
-        run: |
-          export BUILD_DATE="$(date -u +%F)"
-          .github/scripts/build-ipa.sh "$RUNNER_TEMP/ipa"
-
-      - name: Upload IPA artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: GestaltX-${{ steps.build.outputs.version }}
-          path: ${{ steps.build.outputs.ipa }}
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Publish release assets
-        if: env.TAG != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          IPA: ${{ steps.build.outputs.ipa }}
-        run: |
-          version="${TAG#v}"
-          notes="$RUNNER_TEMP/release-notes.md"
-          : > "$notes"
-          printf 'English | [简体中文](https://github.com)\n\n' "$TAG" > "$notes"
-          if [[ -f CHANGELOG.md ]]; then
-            awk -v ver="$version" '
-              $0 ~ "^## \\[" ver "\\]" { found = 1; next }
-              found && /^## \[/ { exit }
-              found { if (!started && $0 == "") next; started = 1; print }
-            ' CHANGELOG.md >> "$notes"
-          fi
-          if ! grep -q '^### ' "$notes"; then
-            printf 'GestaltX %s\n' "$TAG" >> "$notes"
-          fi
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag \
-              --title "GestaltX $TAG" --notes-file "$notes"
-          fi
-          assets=("$IPA")
-          [[ -f CHANGELOG.md ]] && assets+=("CHANGELOG.md")
-          [[ -f CHANGELOG_ZH-CN.md ]] && assets+=("CHANGELOG_ZH-CN.md")
-          gh release upload "$TAG" "${assets[@]}" --clobber
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  {
+    echo "version=$version"
+    echo "ipa=$ipa"
+  } >> "$GITHUB_OUTPUT"
+fi
